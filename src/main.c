@@ -6,12 +6,39 @@
 #include <stdlib.h>
 #include <time.h>
 
+#define STB_PERLIN_IMPLEMENTATION
+#include "../include/stb_perlin.h"
+
 #if defined(PLATFORM_WEB)
     #include <emscripten/emscripten.h>
 #endif
 
 int screenWidth = 800;
 int screenHeight = 800;
+
+typedef struct {
+    union { Texture2D texture; int dummy; };
+    bool has_texture;
+    float temperature, radius, visible_radius;
+    float offset_x, offset_y;
+} Star;
+
+typedef struct {
+    uint32_t x, y;
+    Star *stars;
+    uint32_t n_stars;
+} Sector;
+
+typedef struct {
+    Sector *sectors;
+    uint32_t sectors_len;
+    uint32_t sectors_cap;
+} SectorMap;
+
+typedef struct {
+    float tx, ty;
+    float scale;
+} Cam;
 
 float clamp(float x, float a, float b) {
     if (x < a) return a;
@@ -78,25 +105,45 @@ float coldist(Colour a, Colour b) {
     return powf((a.r-b.r), 2) + powf((a.g-b.g), 2) + powf((a.b-b.b), 2);
 }
 
+float Star_halo_radius(float luminance) {
+    return powf(luminance, 0.3) * 10.0 + 1.0;
+}
 
-Image gen_star(float temperature, float radius) {
+float Star_ray_radius(float halo_radius) {
+    return powf(halo_radius, 1.4) / 2.0;
+}
+
+float Star_luminance(float temperature, float radius) {
     float luminance = powf(temperature, 0.2) * powf(radius, 5.0) / 4e3;
     float rct = powf((fmax(6-radius, 0)), 1.5) * powf(temperature, 1.5);
     luminance += rct / 9e8;
-    float halo_radius = powf(luminance, 0.3) * 10.0 + 1.0;
-    float ray_radius = powf(halo_radius, 1.4) / 2.0;
+    return luminance;
+}
 
-    luminance = clamp(luminance, 0.5, 1000000000);
+float Star_visible_radius(float temperature, float radius) {
+    float luminance = Star_luminance(temperature, radius);
+    float halo_radius = Star_halo_radius(luminance);
+    float ray_radius = Star_ray_radius(halo_radius);
+    return radius + ray_radius;
+}
+
+Image gen_star(float temperature, float radius) {
+    float luminance = Star_luminance(temperature, radius);
+    float halo_radius = Star_halo_radius(luminance);
+    float ray_radius = Star_ray_radius(halo_radius);
+
     Colour colour = kToRGB(temperature);
     // printf("%d %d %d\n", colour.r, colour.g, colour.b);
 
+    luminance = clamp(luminance, 0.5, 1000000000);
     float halo_strength = 0.75 + clamp(0.009 * powf(luminance, 2.0), 0, 0.2);
 
     uint32_t rad = (uint32_t)ray_radius + radius;
-    uint32_t pos_x = rad * 2;
-    uint32_t pos_y = rad * 2;
+    uint32_t pos_x = rad * 1.5;
+    uint32_t pos_y = rad * 1.5;
 
-    Image img = GenImageColor(rad * 4 + 1, rad * 4 + 1, (Colour){.r = 0, .g = 0, .b = 0, .a = 0x00});
+    // TODO: low hanging performance fruit, reduce this * 4 multiplier! * 2 should be enough, or at most * 3
+    Image img = GenImageColor(rad * 3 + 1, rad * 3 + 1, (Colour){.r = 0, .g = 0, .b = 0, .a = 0x00});
 
     float colour_r = colour.r + 30;
     float colour_g = colour.g + 30;
@@ -275,29 +322,6 @@ Image gen_star(float temperature, float radius) {
 
 void draw(void);
 
-typedef struct {
-    Texture2D texture;
-    float temperature, radius;
-    float offset_x, offset_y;
-} Star;
-
-typedef struct {
-    uint32_t x, y;
-    Star *stars;
-    uint32_t n_stars;
-} Sector;
-
-typedef struct {
-    Sector *sectors;
-    uint32_t sectors_len;
-    uint32_t sectors_cap;
-} SectorMap;
-
-typedef struct {
-    float tx, ty;
-    float scale;
-} Cam;
-
 Sector *SectorMap_find(SectorMap *self, uint32_t x, uint32_t y) {
     for (uint32_t i = 0; i < self->sectors_len; i++) {
         if (self->sectors[i].x == x && self->sectors[i].y == y) {
@@ -309,7 +333,29 @@ Sector *SectorMap_find(SectorMap *self, uint32_t x, uint32_t y) {
 
 #define SECTOR_SIZE 512
 
+void Star_generate_texture(Star *self) {
+    clock_t a = clock();
+    Image star_img = gen_star(self->temperature, self->radius);
+    clock_t b = clock();
+    Texture2D texture = LoadTextureFromImage(star_img);
+    clock_t c = clock();
+    UnloadImage(star_img);
+    clock_t d = clock();
+    double gen = (double)(b-a) / CLOCKS_PER_SEC * 1000 * 1000;
+    double tex = (double)(c-b) / CLOCKS_PER_SEC * 1000 * 1000;
+    double unl = (double)(d-c) / CLOCKS_PER_SEC * 1000 * 1000;
+    // printf("%lf %lf %lf\n", gen, tex, unl);
+    self->texture = texture;
+    self->has_texture = true;
+}
+
 void SectorMap_draw(SectorMap *self, Cam *cam) {
+
+    // float star_weight = 1.0 / (1.0 + exp(-20.0 * cam->scale + 4.5));
+    // float density_weight = 1.0 - star_weight;
+    float density_weight = 1.0 / (1.0 + exp(5.0 + 1.0 * log(cam->scale)));
+    float star_weight = 1.0 - density_weight;
+    // printf("%f %f\n", 1.0 / cam->scale, log(cam->scale));
     BeginBlendMode(BLEND_ADD_COLORS);
     for (uint32_t i = 0; i < self->sectors_len; i++) {
         Sector *sector = &self->sectors[i];
@@ -331,6 +377,10 @@ void SectorMap_draw(SectorMap *self, Cam *cam) {
         // );
         for (uint32_t j = 0; j < self->sectors[i].n_stars; j++) {
             Star *star = &sector->stars[j];
+            if (cam->scale * star->visible_radius * 1.0 < 1.0 && star->radius < 5.75) continue;
+            if (!star->has_texture) {
+                Star_generate_texture(star);
+            }
             DrawTextureEx(
                 star->texture,
                 (Vector2) {
@@ -338,12 +388,41 @@ void SectorMap_draw(SectorMap *self, Cam *cam) {
                     .y = (sector->y * SECTOR_SIZE + star->offset_y) * cam->scale + cam->ty
                 },
                 0.0,
-                fmax(cam->scale, 1.0 / star->texture.width),
+                fmax(cam->scale, 5.0 / star->texture.width),
                 WHITE
             );
+            // DrawRectangleLines(
+            //        (sector->x * SECTOR_SIZE + star->offset_x) * cam->scale + cam->tx,
+            //        (sector->y * SECTOR_SIZE + star->offset_y) * cam->scale + cam->ty,
+            //        star->texture.width * cam->scale, star->texture.height * cam->scale, WHITE
+            // );
         }
+
     }
     EndBlendMode();
+
+    for (uint32_t i = 0; i < self->sectors_len; i++) {
+        Sector *sector = &self->sectors[i];
+        int32_t sec_x_ss = sector->x * SECTOR_SIZE * cam->scale + cam->tx;
+        int32_t sec_y_ss = sector->y * SECTOR_SIZE * cam->scale + cam->ty;
+        int32_t sec_size_ss = SECTOR_SIZE * cam->scale;
+        bool offscreen_x = (sec_x_ss + sec_size_ss < 0) || (sec_x_ss > screenWidth);
+        bool offscreen_y = (sec_y_ss + sec_size_ss < 0) || (sec_y_ss > screenHeight);
+        if (offscreen_x || offscreen_y) {
+            continue;
+        }
+        int32_t sec_size_ss_x = sec_size_ss;
+        int32_t sec_size_ss_y = sec_size_ss;
+
+        if (sec_x_ss + sec_size_ss < (int)((sector->x + 1) * SECTOR_SIZE * cam->scale + cam->tx)) {
+            sec_size_ss_x += 1;
+        }
+        if (sec_y_ss + sec_size_ss < (int)((sector->y + 1) * SECTOR_SIZE * cam->scale + cam->ty)) {
+            sec_size_ss_y += 1;
+        }
+
+        DrawRectangle(sec_x_ss, sec_y_ss, sec_size_ss_x, sec_size_ss_y, ColorAlpha(WHITE, density_weight * sector->n_stars / 100.0));
+    }
 }
 
 uint64_t hash(uint64_t x) {
@@ -364,7 +443,14 @@ float random_float() {
 void Sector_generate(Sector *self, int32_t x, int32_t y) {
     self->x = x;
     self->y = y;
-    self->n_stars = 100;
+    float dx = x - 100;
+    float dy = y - 100;
+    float dist = sqrt(dx * dx + dy * dy) / 20;
+    if (dist < 1) {
+        dist = 1;
+    }
+    self->n_stars = (int)(((stb_perlin_fbm_noise3((float)x / 50.0, (float)y / 50.0, 0.0, 2.0, 0.5, 2) + 1.0) / 2.0 * 90.0 + 1.0) * (1.0 / dist));
+    // printf("%d\n", self->n_stars);
     self->stars = malloc(self->n_stars * sizeof(*self->stars));
 
     uint32_t sector_seed = Sector_get_seed(self);
@@ -376,21 +462,10 @@ void Sector_generate(Sector *self, int32_t x, int32_t y) {
         float radius = powf(random_float(), 6.5) * 6.0;
         float temperature = powf(random_float(), 2) * (30000 - 800) + 800;
         // printf("%f %f %f %f\n", offset_x, offset_y, radius, temperature);
-        clock_t a = clock();
-        Image star_img = gen_star(temperature, radius);
-        clock_t b = clock();
-        Texture2D texture = LoadTextureFromImage(star_img);
-        clock_t c = clock();
-        UnloadImage(star_img);
-        clock_t d = clock();
-        double gen = (double)(b-a) / CLOCKS_PER_SEC * 1000 * 1000;
-        double tex = (double)(c-b) / CLOCKS_PER_SEC * 1000 * 1000;
-        double unl = (double)(d-c) / CLOCKS_PER_SEC * 1000 * 1000;
-        printf("%lf %lf %lf\n", gen, tex, unl);
         Star s = (Star) {
             .offset_x = offset_x, .offset_y = offset_y,
-            .temperature = temperature, .radius = radius,
-            .texture = texture,
+            .temperature = temperature, .radius = radius, .visible_radius = Star_visible_radius(temperature, radius),
+            .dummy = 0, .has_texture = false,
         };
         self->stars[i] = s;
     }
@@ -404,7 +479,7 @@ int main(void) {
 
     SetTargetFPS(60);
 
-    const int r = 8;
+    const int r = 200;
     map.sectors = malloc(r * r * sizeof(*map.sectors));
     map.sectors_len = r * r;
     map.sectors_cap = r * r;
@@ -416,7 +491,7 @@ int main(void) {
 
     cam.tx = 0;
     cam.ty = 0;
-    cam.scale = 2;
+    cam.scale = 0.008;
 
 #if defined(PLATFORM_WEB)
     emscripten_set_main_loop(draw, 0, 1);
@@ -460,8 +535,18 @@ void draw(void) {
     
     BeginDrawing();
 
+        clock_t a = clock();
         ClearBackground(BLACK);
         SectorMap_draw(&map, &cam);
+        clock_t b = clock();
+        double time = (double)(b-a) / CLOCKS_PER_SEC;
+        char ftime[100];
+        sprintf(ftime, "%f", time * 1000);
+        float rate = GetFPS();
+        char frate[100];
+        sprintf(frate, "%f", rate);
+        DrawText(ftime, 0, 0, 20, WHITE);
+        DrawText(frate, 0, 22, 20, WHITE);
 
     EndDrawing();
 }

@@ -4,7 +4,7 @@ WEB_OBJECTS := $(patsubst src/%,obj/%,$(SOURCES:.c=.web.o))
 HEADERS := $(shell find include/ -name "*.h")
 
 LIBS := -L. -lGL -lm -lpthread -ldl -lrt -lX11 libraylib.a
-CFLAGS := -Wall -Wextra -g -ggdb -ffunction-sections -fdata-sections
+CFLAGS := -Wall -Wextra -O3 -g -ggdb -ffunction-sections -fdata-sections
 
 main: $(OBJECTS) libraylib.a
 	gcc -o $@ $(OBJECTS) $(LIBS) -Wl,--gc-sections -flto
