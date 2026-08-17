@@ -37,17 +37,15 @@ typedef struct {
 } Sector;
 
 typedef struct {
-    Sector *sectors;
-    uint32_t sectors_len;
-    uint32_t sectors_cap;
-} SectorMap;
-
-typedef struct {
     void **objects;
     uint32_t objects_cap;
     uint32_t (*hash)(void*);
     bool (*eq)(void*, void*);
 } Map;
+
+typedef struct {
+    Map sectors;
+} SectorMap;
 
 Map map_construct(uint32_t (*hash)(void*), bool (*eq)(void*, void*)) {
     void **objects = malloc(32 * sizeof(*objects));
@@ -63,10 +61,13 @@ Map map_construct(uint32_t (*hash)(void*), bool (*eq)(void*, void*)) {
 void *map_find(Map *self, void *object) {
     uint32_t hash = self->hash(object);
     void *found;
+    uint32_t i = 0;
     do {
         found = self->objects[hash % self->objects_cap];
         hash += 1;
+        i += 1;
         if (found == NULL) return NULL;
+        if (i >= self->objects_cap) return NULL;
     } while (!self->eq(found, object));
     return found;
 }
@@ -392,23 +393,16 @@ Texture2D gen_star(float temperature, float radius) {
             px(&img, pos_x + cy, pos_y - cx, col);
         }
     }
-    ImageMipmaps(&img);
+    // ImageMipmaps(&img);
     Texture2D tex = LoadTextureFromImage(img);
     return tex;
 }
 
 void draw(void);
 
-Sector *SectorMap_find(SectorMap *self, uint32_t x, uint32_t y) {
-    for (uint32_t i = 0; i < self->sectors_len; i++) {
-        if (self->sectors[i].x == x && self->sectors[i].y == y) {
-            return &self->sectors[i];
-        }
-    }
-    return NULL;
-}
-
 #define SECTOR_SIZE 1024
+#define QUADRANT_SIZE 512
+#define QUADRANT_SCALE 2
 const float max_stars = 90.0 * 4.0;
 const float min_stars = 1.0;
 
@@ -429,84 +423,6 @@ void Star_generate_texture(Star *self) {
     Texture2D texture = gen_star(self->temperature, self->radius);
     self->texture = texture;
     self->has_texture = true;
-}
-
-void SectorMap_draw(SectorMap *self, Cam *cam) {
-
-    // float star_weight = 1.0 / (1.0 + exp(-20.0 * cam->scale + 4.5));
-    // float density_weight = 1.0 - star_weight;
-    float density_weight = 1.0 / (1.0 + exp(5.0 + 1.3 * log(cam->scale)));
-    // float star_weight = 1.0 - density_weight;
-    printf("%f\n", density_weight);
-    // printf("%f %f\n", 1.0 / cam->scale, log(cam->scale));
-    BeginBlendMode(BLEND_ADD_COLORS);
-    for (uint32_t i = 0; i < self->sectors_len; i++) {
-        Sector *sector = &self->sectors[i];
-        int32_t sec_x_ss = sector->x * SECTOR_SIZE * cam->scale + cam->tx;
-        int32_t sec_y_ss = sector->y * SECTOR_SIZE * cam->scale + cam->ty;
-        int32_t sec_size_ss = SECTOR_SIZE * cam->scale;
-        int32_t epsilon = 100; // allow 100px for objects that might draw themselves slightly over a sector boundary
-        bool offscreen_x = (sec_x_ss + sec_size_ss < -epsilon) || (sec_x_ss > screenWidth + epsilon);
-        bool offscreen_y = (sec_y_ss + sec_size_ss < -epsilon) || (sec_y_ss > screenHeight + epsilon);
-        if (offscreen_x || offscreen_y) {
-            continue;
-        }
-        // DrawRectangleLines(
-        //     sec_x_ss,
-        //     sec_y_ss,
-        //     sec_size_ss,
-        //     sec_size_ss,
-        //     WHITE
-        // );
-        for (uint32_t j = 0; j < self->sectors[i].n_stars; j++) {
-            Star *star = &sector->stars[j];
-            if (cam->scale * star->visible_radius * 1.0 < 1.0 && star->radius < 5.75) continue;
-            if (!star->has_texture) {
-                Star_generate_texture(star);
-            }
-            DrawTextureEx(
-                star->texture,
-                (Vector2) {
-                    .x = (sector->x * SECTOR_SIZE + star->offset_x) * cam->scale + cam->tx,
-                    .y = (sector->y * SECTOR_SIZE + star->offset_y) * cam->scale + cam->ty
-                },
-                0.0,
-                // fmax(cam->scale, 5.0 / star->texture.width),
-                cam->scale,
-                WHITE
-            );
-            // DrawRectangleLines(
-            //        (sector->x * SECTOR_SIZE + star->offset_x) * cam->scale + cam->tx,
-            //        (sector->y * SECTOR_SIZE + star->offset_y) * cam->scale + cam->ty,
-            //        star->texture.width * cam->scale, star->texture.height * cam->scale, WHITE
-            // );
-        }
-
-    }
-    EndBlendMode();
-
-    for (uint32_t i = 0; i < self->sectors_len; i++) {
-        Sector *sector = &self->sectors[i];
-        int32_t sec_x_ss = sector->x * SECTOR_SIZE * cam->scale + cam->tx;
-        int32_t sec_y_ss = sector->y * SECTOR_SIZE * cam->scale + cam->ty;
-        int32_t sec_size_ss = SECTOR_SIZE * cam->scale;
-        bool offscreen_x = (sec_x_ss + sec_size_ss < 0) || (sec_x_ss > screenWidth);
-        bool offscreen_y = (sec_y_ss + sec_size_ss < 0) || (sec_y_ss > screenHeight);
-        if (offscreen_x || offscreen_y) {
-            continue;
-        }
-        int32_t sec_size_ss_x = sec_size_ss;
-        int32_t sec_size_ss_y = sec_size_ss;
-
-        if (sec_x_ss + sec_size_ss < (int)((sector->x + 1) * SECTOR_SIZE * cam->scale + cam->tx)) {
-            sec_size_ss_x += 1;
-        }
-        if (sec_y_ss + sec_size_ss < (int)((sector->y + 1) * SECTOR_SIZE * cam->scale + cam->ty)) {
-            sec_size_ss_y += 1;
-        }
-
-        DrawRectangle(sec_x_ss, sec_y_ss, sec_size_ss_x, sec_size_ss_y, ColorAlpha(WHITE, density_weight * sector->n_stars / max_stars / 1.2));
-    }
 }
 
 uint64_t hash(uint64_t x) {
@@ -533,7 +449,10 @@ void Sector_generate(Sector *self, int32_t x, int32_t y) {
     if (dist < 1) {
         dist = 1;
     }
-    self->n_stars = (int)(((stb_perlin_fbm_noise3((float)x / 50.0, (float)y / 50.0, 0.0, 2.0, 0.5, 2) + 1.0) / 2.0 * max_stars + min_stars) * (1.0 / dist));
+    float noise = stb_perlin_fbm_noise3((float)x / 50.0, (float)y / 50.0, 0.0, 2.0, 0.5, 2);
+    if (noise < -1) noise = -1;
+    if (noise > 1) noise = 1;
+    self->n_stars = (int)(((noise + 1.0) / 2.0 * max_stars + min_stars) * (1.0 / dist));
     // printf("%d\n", self->n_stars);
     self->stars = malloc(self->n_stars * sizeof(*self->stars));
 
@@ -555,36 +474,112 @@ void Sector_generate(Sector *self, int32_t x, int32_t y) {
     }
 }
 
-SectorMap map;
-Cam cam;
+void SectorMap_draw(SectorMap *self, Cam *cam, int32_t quad_x, int32_t quad_y) {
 
-#define QUADRANT_SIZE 512
+    // float star_weight = 1.0 / (1.0 + exp(-20.0 * cam->scale + 4.5));
+    // float density_weight = 1.0 - star_weight;
+    float density_weight = 1.0 / (1.0 + exp(5.0 + 1.3 * log(cam->scale)));
+    // float star_weight = 1.0 - density_weight;
+    printf("%f\n", density_weight);
+    // printf("%f %f\n", 1.0 / cam->scale, log(cam->scale));
+    float width = GetScreenWidth();
+    float height = GetScreenHeight();
 
-Quadrant quad_generate(int32_t x, int32_t y) {
-    Image image = GenImageColor(QUADRANT_SIZE, QUADRANT_SIZE, BLACK);
-    for (int xq = 0; xq < QUADRANT_SIZE; xq++) {
-        for (int yq = 0; yq < QUADRANT_SIZE; yq++) {
-            int dx = xq + x * QUADRANT_SIZE;
-            int dy = yq + y * QUADRANT_SIZE;
-            float dist = sqrt(dx * dx + dy * dy) / 40;
-            if (dist < 1) {
-                dist = 1;
+    int32_t x0 = ((-cam->tx) / cam->scale) / SECTOR_SIZE - quad_x * QUADRANT_SIZE;
+    int32_t y0 = ((-cam->ty) / cam->scale) / SECTOR_SIZE - quad_y * QUADRANT_SIZE;
+    int32_t x1 = x0 + ceil(width / SECTOR_SIZE / cam->scale);
+    int32_t y1 = y0 + ceil(height / SECTOR_SIZE / cam->scale);
+
+    // no idea
+    if (cam->tx > 0) x0 -= 1;
+    if (cam->ty > 0) y0 -= 1;
+    if (cam->tx < 0) x1 += 1;
+    if (cam->ty < 0) y1 += 1;
+
+
+    BeginBlendMode(BLEND_ADD_COLORS);
+    for (int32_t x = x0; x < x1; x++) {
+        for (int32_t y = y0; y < y1; y++) {
+            Sector model_sector = (Sector){.x = x, .y = y};
+            Sector *sector = map_find(&self->sectors, &model_sector);
+
+            if (sector == NULL) {
+                sector = malloc(sizeof(*sector));
+                Sector_generate(sector, x, y);
+                map_insert(&self->sectors, sector);
             }
-            float value = (stb_perlin_fbm_noise3((xq + x * QUADRANT_SIZE) / 50.0, (yq + y * QUADRANT_SIZE) / 50.0, 0.0, 2.0, 0.5, 2) + 1) / 2.0 / dist;
-            int v = value * 255;
-            ImageDrawPixel(&image, xq, yq, (Color){.r = v, .g = v, .b = v, .a = 0xFF});
+
+            int32_t sec_x_ss = sector->x * SECTOR_SIZE * cam->scale + cam->tx;
+            int32_t sec_y_ss = sector->y * SECTOR_SIZE * cam->scale + cam->ty;
+            int32_t sec_size_ss = SECTOR_SIZE * cam->scale;
+            int32_t epsilon = 100; // allow 100px for objects that might draw themselves slightly over a sector boundary
+            bool offscreen_x = (sec_x_ss + sec_size_ss < -epsilon) || (sec_x_ss > screenWidth + epsilon);
+            bool offscreen_y = (sec_y_ss + sec_size_ss < -epsilon) || (sec_y_ss > screenHeight + epsilon);
+            if (offscreen_x || offscreen_y) {
+                continue;
+            }
+            // DrawRectangleLines(
+            //     sec_x_ss,
+            //     sec_y_ss,
+            //     sec_size_ss,
+            //     sec_size_ss,
+            //     WHITE
+            // );
+            for (uint32_t j = 0; j < sector->n_stars; j++) {
+                Star *star = &sector->stars[j];
+                if (cam->scale * star->visible_radius * 1.0 < 1.0 && star->radius < 5.75) continue;
+                if (!star->has_texture) {
+                    Star_generate_texture(star);
+                }
+                DrawTextureEx(
+                    star->texture,
+                    (Vector2) {
+                        .x = (sector->x * SECTOR_SIZE + star->offset_x) * cam->scale + cam->tx,
+                        .y = (sector->y * SECTOR_SIZE + star->offset_y) * cam->scale + cam->ty
+                    },
+                    0.0,
+                    // fmax(cam->scale, 5.0 / star->texture.width),
+                    cam->scale,
+                    WHITE
+                );
+                // DrawRectangleLines(
+                //        (sector->x * SECTOR_SIZE + star->offset_x) * cam->scale + cam->tx,
+                //        (sector->y * SECTOR_SIZE + star->offset_y) * cam->scale + cam->ty,
+                //        star->texture.width * cam->scale, star->texture.height * cam->scale, WHITE
+                // );
+            }
         }
     }
+    EndBlendMode();
 
-    Texture2D texture = LoadTextureFromImage(image);
-    Quadrant quad = (Quadrant){
-        .x = x, .y = y,
-        .sectors = (SectorMap){.sectors = NULL, .sectors_len = 0, .sectors_cap = 0},
-        .texture = texture,
-    };
-    UnloadImage(image);
-    return quad;
+    for (int32_t x = x0; x < x1; x++) {
+        for (int32_t y = y0; y < y1; y++) {
+            Sector model_sector = (Sector){.x = x, .y = y};
+            Sector *sector = map_find(&self->sectors, &model_sector);
+            int32_t sec_x_ss = sector->x * SECTOR_SIZE * cam->scale + cam->tx;
+            int32_t sec_y_ss = sector->y * SECTOR_SIZE * cam->scale + cam->ty;
+            int32_t sec_size_ss = SECTOR_SIZE * cam->scale;
+            bool offscreen_x = (sec_x_ss + sec_size_ss < 0) || (sec_x_ss > screenWidth);
+            bool offscreen_y = (sec_y_ss + sec_size_ss < 0) || (sec_y_ss > screenHeight);
+            if (offscreen_x || offscreen_y) {
+                continue;
+            }
+            int32_t sec_size_ss_x = sec_size_ss;
+            int32_t sec_size_ss_y = sec_size_ss;
+
+            if (sec_x_ss + sec_size_ss < (int)((sector->x + 1) * SECTOR_SIZE * cam->scale + cam->tx)) {
+                sec_size_ss_x += 1;
+            }
+            if (sec_y_ss + sec_size_ss < (int)((sector->y + 1) * SECTOR_SIZE * cam->scale + cam->ty)) {
+                sec_size_ss_y += 1;
+            }
+
+            DrawRectangle(sec_x_ss, sec_y_ss, sec_size_ss_x, sec_size_ss_y, ColorAlpha(WHITE, density_weight * sector->n_stars / max_stars / 1.2));
+        }
+    }
 }
+
+Cam cam;
 
 uint32_t quad_hash(Quadrant *q) {
     return hash(q->x) + hash(q->y);
@@ -593,6 +588,44 @@ uint32_t quad_hash(Quadrant *q) {
 bool quad_eq(Quadrant *q1, Quadrant *q2) {
     return q1->x == q2->x && q1->y == q2->y;
 }
+
+uint32_t sector_hash(Sector *q) {
+    return hash(q->x) + hash(q->y);
+}
+
+bool sector_eq(Sector *q1, Sector *q2) {
+    return q1->x == q2->x && q1->y == q2->y;
+}
+
+Quadrant quad_generate(int32_t x, int32_t y) {
+    const int texture_size = QUADRANT_SIZE / QUADRANT_SCALE;
+    Image image = GenImageColor(QUADRANT_SIZE, QUADRANT_SIZE, BLACK);
+    for (int xq = 0; xq < texture_size; xq++) {
+        for (int yq = 0; yq < texture_size; yq++) {
+            float dx = xq * QUADRANT_SCALE + x * QUADRANT_SIZE - 100;
+            float dy = yq * QUADRANT_SCALE + y * QUADRANT_SIZE - 100;
+            // float dx = x - 100;
+            // float dy = y - 100;
+            float dist = sqrt(dx * dx + dy * dy) / 20;
+            if (dist < 1) {
+                dist = 1;
+            }
+            float value = (stb_perlin_fbm_noise3((xq * QUADRANT_SCALE + x * QUADRANT_SIZE) / 50.0, (yq * QUADRANT_SCALE + y * QUADRANT_SIZE) / 50.0, 0.0, 2.0, 0.5, 2) + 1) / 2.0;
+            int v = value * 0.802296 / 1.2 / dist * 255;
+            ImageDrawPixel(&image, xq, yq, (Color){.r = v, .g = v, .b = v, .a = 0xFF});
+        }
+    }
+
+    Texture2D texture = LoadTextureFromImage(image);
+    Quadrant quad = (Quadrant){
+        .x = x, .y = y,
+        .sectors = (SectorMap){.sectors = map_construct(&sector_hash, &sector_eq)},
+        .texture = texture,
+    };
+    UnloadImage(image);
+    return quad;
+}
+
 
 int main(void) {
     InitWindow(screenWidth, screenHeight, "raylib [core] example - basic window");
@@ -624,11 +657,11 @@ int main(void) {
     }
 #endif
 
-    for (uint32_t i = 0; i < map.sectors_len; i++) {
-        for (uint32_t j = 0; j < map.sectors[i].n_stars; j++) {
-            UnloadTexture(map.sectors[i].stars[j].texture);
-        }
-    }
+    // for (uint32_t i = 0; i < map.sectors_len; i++) {
+    //     for (uint32_t j = 0; j < map.sectors[i].n_stars; j++) {
+    //         UnloadTexture(map.sectors[i].stars[j].texture);
+    //     }
+    // }
 
     CloseWindow();
     return 0;
@@ -674,37 +707,41 @@ void draw(void) {
         // no idea
         if (cam.tx > 0) x0 -= 1;
         if (cam.ty > 0) y0 -= 1;
+        if (cam.tx < 0) x1 += 1;
+        if (cam.ty < 0) y1 += 1;
 
         for (int32_t x = x0; x < x1; x++) {
             for (int32_t y = y0; y < y1; y++) {
+                // printf("%d %d, ", x, y);
                 Quadrant test_quad = (Quadrant) {.x = x, .y = y};
                 Quadrant *quad = map_find(&quadmap, &test_quad);
                 if (quad == NULL) {
                     quad = malloc(sizeof(*quad));
                     *quad = quad_generate(x, y);
                     map_insert(&quadmap, quad);
-                    printf("Made new quad %d %d\n", x, y);
+                    // printf("Made new quad %d %d\n", x, y);
                 }
                 if (log(cam.scale) < -5) {
                     DrawTextureEx(quad->texture, (Vector2){
                             .x = quad->x * QUADRANT_SIZE * SECTOR_SIZE * cam.scale + cam.tx,
                             .y = quad->y * QUADRANT_SIZE * SECTOR_SIZE * cam.scale + cam.ty,
-                        }, 0.0, cam.scale * SECTOR_SIZE, WHITE);
+                        }, 0.0, cam.scale * SECTOR_SIZE * QUADRANT_SCALE, WHITE);
                 } else {
-                    SectorMap_draw(&quad->sectors, &cam);
+                    SectorMap_draw(&quad->sectors, &cam, x, y);
                 }
             }
         }
+        // printf("\n");
 
         clock_t b = clock();
         double time = (double)(b-a) / CLOCKS_PER_SEC;
         char ftime[100];
-        sprintf(ftime, "%f", time * 1000);
+        // sprintf(ftime, "%f", time * 1000);
         float rate = GetFPS();
         char frate[100];
-        sprintf(frate, "%f", rate);
+        // sprintf(frate, "%f", rate);
         char zoom[100];
-        sprintf(zoom, "%f", log(cam.scale));
+        // sprintf(zoom, "%f", log(cam.scale));
         DrawText(ftime, 0, 0, 20, WHITE);
         DrawText(frate, 0, 22, 20, WHITE);
         DrawText(zoom, 0, 44, 20, WHITE);
