@@ -1,0 +1,6 @@
+obj
+raylib
+main
+*.a
+compile_commands.json
+.clangd

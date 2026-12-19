@@ -1,10 +1,3 @@
-// TODO
-//
-// possibly make a sector-wide texture with all of its stars, maybe bad idea cos of dissapearing stars. perhaps it only contains the big stars that don't disappear
-// better anti aliasing, make stars sort of fade out rather than flicker out when they become small. perhaps a "small" texture
-// bigger multi-sector texture of the background color
-// thread-ise the generating of star textures
-// 
 #include "../raylib/src/raylib.h"
 #include <math.h>
 #include <stdint.h>
@@ -12,6 +5,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <time.h>
+#include "../include/vec.h"
+#include "../include/vector.h"
+#include "../include/obj.h"
 
 #define STB_PERLIN_IMPLEMENTATION
 #include "../include/stb_perlin.h"
@@ -20,143 +16,34 @@
     #include <emscripten/emscripten.h>
 #endif
 
+float min3(float a, float b, float c) {
+    return fmin(fmin(a, b), c);
+}
+float max3(float a, float b, float c) {
+    return fmax(fmax(a, b), c);
+}
+
 int screenWidth = 800;
 int screenHeight = 800;
 
 typedef struct {
-    union { Texture2D texture; int dummy; };
-    bool has_texture;
-    float temperature, radius, visible_radius;
-    float offset_x, offset_y;
-} Star;
-
-typedef struct {
-    uint32_t x, y;
-    Star *stars;
-    uint32_t n_stars;
-} Sector;
-
-typedef struct {
-    void **objects;
-    uint32_t objects_cap;
-    uint32_t (*hash)(void*);
-    bool (*eq)(void*, void*);
-} Map;
-
-typedef struct {
-    Map sectors;
-} SectorMap;
-
-Map map_construct(uint32_t (*hash)(void*), bool (*eq)(void*, void*)) {
-    void **objects = malloc(32 * sizeof(*objects));
-    memset(objects, 0, 32 * sizeof(*objects));
-    return (Map) {
-        .objects = objects,
-        .objects_cap = 32,
-        .hash = hash,
-        .eq = eq,
-    };
-}
-
-void *map_find(Map *self, void *object) {
-    uint32_t hash = self->hash(object);
-    void *found;
-    uint32_t i = 0;
-    do {
-        found = self->objects[hash % self->objects_cap];
-        hash += 1;
-        i += 1;
-        if (found == NULL) return NULL;
-        if (i >= self->objects_cap) return NULL;
-    } while (!self->eq(found, object));
-    return found;
-}
-
-void map_insert(Map *self, void *object) {
-    uint32_t hash = self->hash(object);
-    void *found;
-    uint32_t iters = 0;
-    do {
-        found = self->objects[(hash + iters) % self->objects_cap];
-        iters += 1;
-    } while (found != NULL && iters < (self->objects_cap / 2));
-    if (found != NULL) {
-        void **new_objects = malloc((self->objects_cap *= 2) * sizeof(*self->objects));
-        memset(new_objects, 0, self->objects_cap * sizeof(*new_objects));
-        void **objects = self->objects;
-        self->objects = new_objects;
-
-        for (uint32_t i = 0; i < self->objects_cap / 2; i++) {
-            if (objects[i] != NULL) {
-                map_insert(self, objects[i]);
-            }
-        }
-        map_insert(self, object);
-    } else {
-        self->objects[(hash + iters - 1) % self->objects_cap] = object;
-    }
-}
-
-typedef struct {
-    float tx, ty;
-    float scale;
+    double tx, ty;
+    double scale;
 } Cam;
 
 typedef struct {
-    int32_t x, y;
-    SectorMap sectors;
-    Texture2D texture;
-} Quadrant;
+    Vec2f pos;
+    Vec2f vel;
+    double rot;
+} Glider;
 
-float clamp(float x, float a, float b) {
+double clamp(double x, double a, double b) {
     if (x < a) return a;
     if (x > b) return b;
     return x;
 }
 
 typedef Color Colour;
-
-//This is not my function lol
-Colour kToRGB(float k) {
-    float temp = k / 100.0;
-    int16_t r, g, b;
-
-    if (temp <= 66) {
-    	r = 255;
-    } else {
-    	r = temp - 60;
-    	r = 329.698727446 * pow(r, -0.1332047592);
-    	if (r < 0) r = 0;
-    	if (r > 255) r = 255;
-    }
-
-    if (temp <= 66) {
-    	g = temp;
-    	g = 99.4708025861 * log(g) - 161.1195681661;
-    	if (g < 0) g = 0;
-    	if (g > 255) g = 255;
-    } else {
-    	g = temp - 60;
-    	g = 288.1221695283 * pow(g, -0.0755148492);
-    	if (g < 0) g = 0;
-    	if (g > 255) g = 255;
-    }
-
-    if (temp >= 66) {
-    	b = 255;
-    } else {
-    	if (temp <= 19) {
-    		b = 0;
-    	} else {
-    		b = temp - 10;
-    		b = 138.5177312231 * log(b) - 305.0447927307;
-    		if (b < 0) b = 0;
-    		if (b > 255) b = 255;
-    	}
-    }
-
-    return (Colour) {.r = (r & 0xff), .g = (g & 0xff), .b = (b & 0xff), .a = 0xff};
-}
 
 void px(Image *img, uint32_t x, uint32_t y, Colour colour) {
     Colour orig_px = ((Colour*)img->data)[y * img->width + x];
@@ -169,261 +56,8 @@ void px(Image *img, uint32_t x, uint32_t y, Colour colour) {
     ImageDrawPixel(img, x, y, (Colour){.r = r, .g = g, .b = b, .a = 0xff});
 }
 
-float coldist(Colour a, Colour b) {
-    return powf((a.r-b.r), 2) + powf((a.g-b.g), 2) + powf((a.b-b.b), 2);
-}
-
-float Star_halo_radius(float luminance) {
-    return powf(luminance, 0.3) * 10.0 + 1.0;
-}
-
-float Star_ray_radius(float halo_radius) {
-    return powf(halo_radius, 1.4) / 2.0;
-}
-
-float Star_luminance(float temperature, float radius) {
-    float luminance = powf(temperature, 0.2) * powf(radius, 5.0) / 4e3;
-    float rct = powf((fmax(6-radius, 0)), 1.5) * powf(temperature, 1.5);
-    luminance += rct / 9e8;
-    return luminance;
-}
-
-float Star_visible_radius(float temperature, float radius) {
-    float luminance = Star_luminance(temperature, radius);
-    float halo_radius = Star_halo_radius(luminance);
-    float ray_radius = Star_ray_radius(halo_radius);
-    return radius + ray_radius;
-}
-
-uint8_t memory[1000 * 1000 * 4];
-Map quadmap;
-
-Texture2D gen_star(float temperature, float radius) {
-    float luminance = Star_luminance(temperature, radius);
-    float halo_radius = Star_halo_radius(luminance);
-    float ray_radius = Star_ray_radius(halo_radius);
-
-    Colour colour = kToRGB(temperature);
-    // printf("%d %d %d\n", colour.r, colour.g, colour.b);
-
-    luminance = clamp(luminance, 0.5, 1000000000);
-    float halo_strength = 0.75 + clamp(0.009 * powf(luminance, 2.0), 0, 0.2);
-
-    uint32_t rad = (uint32_t)ray_radius + radius;
-    uint32_t pos_x = rad * 1.5;
-    uint32_t pos_y = rad * 1.5;
-
-    // TODO: low hanging performance fruit, reduce this * 4 multiplier! * 2 should be enough, or at most * 3
-    Image img = GenImageColor(rad * 3 + 1, rad * 3 + 1, (Colour){.r = 0, .g = 0, .b = 0, .a = 0x00});
-    // memset(memory, 0, (rad * 3 + 1) * (rad * 3 + 1) * 4);
-    // Image img = {
-    //     .data = memory,
-    //     .width = rad * 3 + 1,
-    //     .height = rad * 3 + 1,
-    //     .mipmaps = 1,
-    //     .format = PIXELFORMAT_UNCOMPRESSED_R8G8B8A8
-    // };
-
-    float colour_r = colour.r + 30;
-    float colour_g = colour.g + 30;
-    float colour_b = colour.b + 30;
-
-    const int n_colours = 4;
-    const int block_size = 2;
-    Colour palette_cols[n_colours + 1];
-    float frac = 0.0;
-    int32_t palette_len = 0;
-    while (frac <= 1.0) {
-        float dist = powf(frac, (1.0 - halo_strength));
-        float r_ = colour_r * luminance * (1.0 - dist);
-        float g_ = colour_g * luminance * (1.0 - dist);
-        float b_ = colour_b * luminance * (1.0 - dist);
-        if (r_ > 255.0) { r_ = 255.0; }
-        if (g_ > 255.0) { g_ = 255.0; }
-        if (b_ > 255.0) { b_ = 255.0; }
-        uint8_t a = 0xff;
-        if (r_ < 0.1 && g_ < 0.1 && b_ < 0.1) {
-            a = 0x00;
-        }
-        Colour col = (Colour){.r = (uint8_t)r_, .g = (uint8_t)g_, .b = (uint8_t)b_, .a = a};
-        bool in_palette = false;
-        for (int i = 0; i < palette_len; i++) {
-            Colour c1 = palette_cols[i];
-            Colour c2 = col;
-            if (c1.r == c2.r && c1.g == c2.g && c1.b == c2.b) {
-                in_palette = true;
-                break;
-            }
-        }
-
-        if (!in_palette) {
-            palette_cols[palette_len] = col;
-            palette_len += 1;
-        }
-
-        frac += 1.0 / n_colours;
-    }
-
-    int x0 = floor(pos_x - halo_radius - radius);
-    int y0 = floor(pos_y - halo_radius - radius);
-
-    const uint8_t dithers[] = {
-        1, 0,
-        0, 0,
-    
-        1, 0,
-        0, 1,
-    
-        1, 0,
-        1, 1,
-    
-        1, 1,
-        1, 1
-    };
-
-    // printf("%d, %d, %d, %d, %d\n", x0, pos_x + 1, y0, pos_y + 1, rad);
-    for (int32_t x = x0; x < pos_x+1;x++) {
-        for (int32_t y = y0; y < pos_y+1;y++) {
-            int32_t cx = x - pos_x;
-            int32_t cy = y - pos_y;
-            float raw_dist = sqrt(cx*cx + cy*cy) - radius;
-            float dist = clamp(raw_dist / halo_radius, 0.0, 1.0);
-          
-            dist = powf(dist, 1.0 - halo_strength);
-
-            float r = clamp(colour_r * luminance * (1.0 - dist), 0, 255);
-            float g = clamp(colour_g * luminance * (1.0 - dist), 0, 255);
-            float b = clamp(colour_b * luminance * (1.0 - dist), 0, 255);
-            
-            Colour col = (Colour){.r = r, .g = g, .b = b, .a = 0xff};
-                
-            if (cx % block_size != 0 || cy % block_size != 0) {
-               if (raw_dist < 0.1) {
-                    // draw the outline of the star, so it's less blocky
-                    px(&img, pos_x + cx, pos_y + cy, col);
-                    px(&img, pos_x - cx, pos_y + cy, col);
-                    px(&img, pos_x + cx, pos_y - cy, col);
-                    px(&img, pos_x - cx, pos_y - cy, col);
-                }
-                continue;
-            }
-
-            Colour cols[2];
-            float min_dist = 10000000000000.0;
-
-            // find the min distance colours
-            for (int i = 0; i < palette_len; i++) {
-                float dist = coldist(col, palette_cols[i]);
-                if (dist < min_dist) {
-                    cols[0] = palette_cols[i];
-                    min_dist = dist;
-                }
-            }
-            min_dist = 10000000000000.0;
-
-            // find the second min distance colours
-            for (int i = 0; i < palette_len; i++) {
-                float dist = coldist(col, palette_cols[i]);
-                if (dist < min_dist && (cols[0].r != palette_cols[i].r && cols[0].g != palette_cols[i].g && cols[0].b != palette_cols[i].b)) {
-                    cols[1] = palette_cols[i];
-                    min_dist = dist;
-                }
-            }
-
-            float col0_dist = coldist(col, cols[0]);
-            float col1_dist = coldist(col, cols[1]);
-
-            float between = round((col1_dist - col0_dist) / (col0_dist + col1_dist) * (block_size * block_size - 1.0));
-            // printf("%f %f %f\n", between, col0_dist, col1_dist);
-
-            uint32_t block_offset = block_size * block_size * between;
-            for (int32_t dx = 0; dx < block_size; dx++) {
-                for (int32_t dy = 0; dy < block_size; dy++) {
-                    int32_t xa = cx + dx;
-                    int32_t ya = cy + dy;
-                    Colour colo = cols[1-dithers[block_offset + dx * block_size + dy]];
-
-                    px(&img, pos_x + xa, pos_y + ya, colo);
-                    px(&img, pos_x - xa, pos_y + ya, colo);
-                    px(&img, pos_x + xa, pos_y - ya, colo);
-                    px(&img, pos_x - xa, pos_y - ya, colo);
-                }
-            }
-        }
-    }
-
-
-    for (int cx = 0; cx < ray_radius; cx++) {
-        int32_t width = fmax((ray_radius - cx) / 12, 1);
-        for (int cy = 0; cy < width; cy++) {
-            float raw_dist = sqrt(cx*cx + cy*cy) - radius;
-            float dist = clamp(raw_dist / halo_radius / 1.5, 0.0, 1.0);
-
-            dist = powf(dist, 1.0 - halo_strength);
-
-            float r = clamp(colour_r * luminance * (1.0 - dist), 0, 255);
-            float g = clamp(colour_g * luminance * (1.0 - dist), 0, 255);
-            float b = clamp(colour_b * luminance * (1.0 - dist), 0, 255);
-            
-            Colour col = (Colour){.r = r, .g = g, .b = b, .a = 0xff};
-            
-            // closest in the palette
-            Colour col_quantised;
-            float min_dist = 10000000000000.0;
-
-            // find the min and second min distance colours
-            for (int i = 0; i < palette_len; i++) {
-                float dist = coldist(col, palette_cols[i]);
-                if (dist < min_dist) {
-                    col_quantised = palette_cols[i];
-                    min_dist = dist;
-                }
-            }
-            
-            // h rays, reflected
-            px(&img, pos_x + cx, pos_y + cy, col);
-            px(&img, pos_x - cx, pos_y + cy, col);
-            px(&img, pos_x - cx, pos_y - cy, col);
-            px(&img, pos_x + cx, pos_y - cy, col);
-
-            // v rays, reflected
-            px(&img, pos_x + cy, pos_y + cx, col);
-            px(&img, pos_x - cy, pos_y + cx, col);
-            px(&img, pos_x - cy, pos_y - cx, col);
-            px(&img, pos_x + cy, pos_y - cx, col);
-        }
-    }
-    // ImageMipmaps(&img);
-    Texture2D tex = LoadTextureFromImage(img);
-    return tex;
-}
 
 void draw(void);
-
-#define SECTOR_SIZE 1024
-#define QUADRANT_SIZE 512
-#define QUADRANT_SCALE 2
-const float max_stars = 90.0 * 4.0;
-const float min_stars = 1.0;
-
-
-void Star_generate_texture(Star *self) {
-    // clock_t a = clock();
-    // Image star_img = gen_star(self->temperature, self->radius);
-    // clock_t b = clock();
-    // Texture2D texture = LoadTextureFromImage(star_img);
-    // clock_t c = clock();
-    // UnloadImage(star_img);
-    // clock_t d = clock();
-    // double gen = (double)(b-a) / CLOCKS_PER_SEC * 1000 * 1000;
-    // double tex = (double)(c-b) / CLOCKS_PER_SEC * 1000 * 1000;
-    // double unl = (double)(d-c) / CLOCKS_PER_SEC * 1000 * 1000;
-    // printf("%lf %lf %lf\n", gen, tex, unl);
-    // 
-    Texture2D texture = gen_star(self->temperature, self->radius);
-    self->texture = texture;
-    self->has_texture = true;
-}
 
 uint64_t hash(uint64_t x) {
     x = (x ^ (x >> 30)) * UINT64_C(0xbf58476d1ce4e5b9);
@@ -432,223 +66,299 @@ uint64_t hash(uint64_t x) {
     return x;
 }
 
-uint32_t Sector_get_seed(Sector *self) {
-    return hash((uint64_t)self->x << 32 | self->y) & 0xFFFFFFFF;
+double random_double() {
+    return (double)GetRandomValue(0, 0x7FFFFFFF) / (double)0x7FFFFFFF;
 }
 
-float random_float() {
-    return (float)GetRandomValue(0, 0x7FFFFFFF) / (float)0x7FFFFFFF;
+Texture2D gen_tree() {
+    Image img = GenImageColor(1, 1, (Colour){.r = 0, .g = 0, .b = 0, .a = 0x00});
+    Texture2D tex = LoadTextureFromImage(img);
+    return tex;
 }
 
-void Sector_generate(Sector *self, int32_t x, int32_t y) {
-    self->x = x;
-    self->y = y;
-    float dx = x - 100;
-    float dy = y - 100;
-    float dist = sqrt(dx * dx + dy * dy) / 20;
-    if (dist < 1) {
-        dist = 1;
+inline double radians(double v) {
+    return v / 180 * PI;
+}
+
+const double alpha_cl_cd[] = {
+ -14.750, 0.3156, 0.14464,
+ -14.500, 1.0248, 0.03605,
+ -14.250, 1.0371, 0.03284,
+ -14.000, 1.0347, 0.03166,
+ -13.750, 1.0214, 0.03117,
+ -13.500, 1.0070, 0.03090,
+ -13.250, 0.9948, 0.03059,
+ -13.000, 0.9847, 0.03027,
+ -12.750, 0.9771, 0.02987,
+ -12.500, 0.9635, 0.02930,
+ -12.250, 0.9347, 0.02845,
+ -12.000, 0.9045, 0.02781,
+ -11.750, 0.8800, 0.02584,
+ -11.500, 0.8522, 0.02475,
+ -11.250, 0.8218, 0.02455,
+ -11.000, 0.7899, 0.02444,
+ -10.750, 0.7579, 0.02416,
+ -10.500, 0.7261, 0.02364,
+ -10.250, 0.6946, 0.02280,
+ -10.000, 0.6628, 0.02209,
+  -9.750, 0.6348, 0.02188,
+  -9.500, 0.6138, 0.01942,
+  -9.250, 0.5853, 0.01872,
+  -9.000, 0.5602, 0.01823,
+  -8.750, 0.5348, 0.01779,
+  -8.500, 0.5089, 0.01733,
+  -8.250, 0.4853, 0.01678,
+  -8.000, 0.4604, 0.01615,
+  -7.750, 0.4358, 0.01569,
+  -7.500, 0.4099, 0.01537,
+  -7.250, 0.3842, 0.01500,
+  -7.000, 0.3599, 0.01406,
+  -6.750, 0.3365, 0.01283,
+  -6.500, 0.3112, 0.01219,
+  -6.250, 0.2852, 0.01169,
+  -5.750, 0.2325, 0.01090,
+  -5.500, 0.2059, 0.01057,
+  -5.250, 0.1791, 0.01026,
+  -5.000, 0.1523, 0.00999,
+  -4.750, 0.1255, 0.00972,
+  -4.500, 0.0985, 0.00947,
+  -4.250, 0.0714, 0.00926,
+  -4.000, 0.0440, 0.00908,
+  -3.750, 0.0175, 0.00870,
+  -3.500, 0.0096, 0.00847,
+  -3.250, 0.0371, 0.00830,
+  -3.000, 0.0645, 0.00818,
+  -2.750, 0.0922, 0.00806,
+  -2.500, 0.1198, 0.00796,
+  -2.250, 0.1471, 0.00784,
+  -2.000, 0.1747, 0.00767,
+  -1.750, 0.2020, 0.00752,
+  -1.500, 0.2293, 0.00737,
+  -1.250, 0.2564, 0.00718,
+  -1.000, 0.2833, 0.00701,
+  -0.750, 0.3107, 0.00686,
+  -0.500, 0.3380, 0.00677,
+  -0.250, 0.3651, 0.00664,
+   0.000, 0.3918, 0.00645,
+   0.250, 0.4171, 0.00614,
+   0.500, 0.4408, 0.00578,
+   0.750, 0.4632, 0.00547,
+   1.000, 0.4866, 0.00538,
+   1.250, 0.5201, 0.00546,
+   1.500, 0.5600, 0.00558,
+   1.750, 0.6022, 0.00572,
+   2.000, 0.6464, 0.00585,
+   2.250, 0.6708, 0.00598,
+   2.500, 0.6949, 0.00612,
+   2.750, 0.7187, 0.00628,
+   3.000, 0.7423, 0.00647,
+   3.250, 0.7650, 0.00672,
+   3.500, 0.7870, 0.00702,
+   3.750, 0.8091, 0.00733,
+   4.000, 0.8326, 0.00757,
+   4.250, 0.8567, 0.00779,
+   4.500, 0.8810, 0.00801,
+   4.750, 0.9060, 0.00819,
+   5.000, 0.9314, 0.00836,
+   5.250, 0.9570, 0.00852,
+   5.500, 0.9822, 0.00872,
+   5.750, 1.0081, 0.00886,
+   6.000, 1.0330, 0.00909,
+   6.250, 1.0590, 0.00923,
+   6.500, 1.0840, 0.00945,
+   6.750, 1.1090, 0.00966,
+   7.000, 1.1341, 0.00988,
+   7.250, 1.1584, 0.01014,
+   7.500, 1.1816, 0.01048,
+   7.750, 1.2028, 0.01097,
+   8.250, 1.2407, 0.01224,
+   8.500, 1.2606, 0.01279,
+   8.750, 1.2805, 0.01333,
+   9.000, 1.3008, 0.01381,
+   9.250, 1.3208, 0.01430,
+   9.500, 1.3401, 0.01481,
+   9.750, 1.3571, 0.01539,
+  10.000, 1.3618, 0.01664,
+  10.250, 1.3715, 0.01761,
+  10.500, 1.3856, 0.01831,
+  10.750, 1.4007, 0.01897,
+  11.000, 1.4136, 0.01976,
+  11.250, 1.4236, 0.02077,
+  11.500, 1.4375, 0.02154,
+  11.750, 1.4503, 0.02239,
+  12.000, 1.4619, 0.02335,
+  12.250, 1.4724, 0.02441,
+  12.500, 1.4810, 0.02565,
+  12.750, 1.4847, 0.02733,
+  13.000, 1.4888, 0.02903,
+  13.250, 1.4985, 0.03033,
+  13.500, 1.5063, 0.03185,
+  13.750, 1.5122, 0.03356,
+  14.000, 1.5169, 0.03546,
+  14.250, 1.5205, 0.03753,
+  14.500, 1.5231, 0.03975,
+  14.750, 1.5240, 0.04222,
+  15.000, 1.5231, 0.04500,
+  15.250, 1.5193, 0.04819,
+  15.500, 1.5118, 0.05198,
+  15.750, 1.5001, 0.05647,
+  16.000, 1.4855, 0.06151,
+  16.250, 1.4724, 0.06656,
+  16.500, 1.4677, 0.07059,
+  16.750, 1.4609, 0.07500,
+  17.000, 1.4527, 0.07967,
+  17.250, 1.4435, 0.08463,
+  17.500, 1.4336, 0.08975,
+  17.750, 1.4229, 0.09504,
+  18.000, 1.4117, 0.10050,
+};
+
+double Cl_of_alpha(double alpha) {
+    double degrees = alpha / PI * 180;
+    double position = degrees / 0.25;
+    int index = (int)position + 59;
+    if (index < 0 || index > 130) {
+        return 0.5;
     }
-    float noise = stb_perlin_fbm_noise3((float)x / 50.0, (float)y / 50.0, 0.0, 2.0, 0.5, 2);
-    if (noise < -1) noise = -1;
-    if (noise > 1) noise = 1;
-    self->n_stars = (int)(((noise + 1.0) / 2.0 * max_stars + min_stars) * (1.0 / dist));
-    // printf("%d\n", self->n_stars);
-    self->stars = malloc(self->n_stars * sizeof(*self->stars));
-
-    uint32_t sector_seed = Sector_get_seed(self);
-
-    SetRandomSeed(sector_seed);
-    for (uint32_t i = 0; i < self->n_stars; i++) {
-        float offset_x = GetRandomValue(0, SECTOR_SIZE - 1);
-        float offset_y = GetRandomValue(0, SECTOR_SIZE - 1);
-        float radius = powf(random_float(), 6.5) * 6.0;
-        float temperature = powf(random_float(), 2) * (30000 - 800) + 800;
-        // printf("%f %f %f %f\n", offset_x, offset_y, radius, temperature);
-        Star s = (Star) {
-            .offset_x = offset_x, .offset_y = offset_y,
-            .temperature = temperature, .radius = radius, .visible_radius = Star_visible_radius(temperature, radius),
-            .dummy = 0, .has_texture = false,
-        };
-        self->stars[i] = s;
+    return alpha_cl_cd[index * 3 + 1];
+}
+double Cd_of_alpha(double alpha) {
+    double degrees = alpha / PI * 180;
+    double position = degrees / 0.25;
+    int index = (int)position + 59;
+    if (index < 0) {
+        return 0.14464;
+    } else if (index > 130) {
+        printf("%f\n", 0.10050 + (-0.09504 + 0.10050) * (index - 130));
+        return fmin(0.10050 + (-0.09504 + 0.10050) * (index - 130), 500);
     }
+    return alpha_cl_cd[index * 3 + 2];
 }
 
-void SectorMap_draw(SectorMap *self, Cam *cam, int32_t quad_x, int32_t quad_y) {
+const int scl = 4;
 
-    // float star_weight = 1.0 / (1.0 + exp(-20.0 * cam->scale + 4.5));
-    // float density_weight = 1.0 - star_weight;
-    float density_weight = 1.0 / (1.0 + exp(5.0 + 1.3 * log(cam->scale)));
-    // float star_weight = 1.0 - density_weight;
-    printf("%f\n", density_weight);
-    // printf("%f %f\n", 1.0 / cam->scale, log(cam->scale));
-    float width = GetScreenWidth();
-    float height = GetScreenHeight();
+float max(float a, float b) { return b > a ? b : a; }
+float min(float a, float b) { return b < a ? b : a; }
 
-    int32_t x0 = ((-cam->tx) / cam->scale) / SECTOR_SIZE - quad_x * QUADRANT_SIZE;
-    int32_t y0 = ((-cam->ty) / cam->scale) / SECTOR_SIZE - quad_y * QUADRANT_SIZE;
-    int32_t x1 = x0 + ceil(width / SECTOR_SIZE / cam->scale);
-    int32_t y1 = y0 + ceil(height / SECTOR_SIZE / cam->scale);
+// float depth[screenWidth * screenHeight];
 
-    // no idea
-    if (cam->tx > 0) x0 -= 1;
-    if (cam->ty > 0) y0 -= 1;
-    if (cam->tx < 0) x1 += 1;
-    if (cam->ty < 0) y1 += 1;
+void fillBottomFlatTriangle(Vec3f v1, Vec3f v2, Vec3f v3, Color c) {
+    float invslope1 = (v2.x - v1.x) / (v2.y - v1.y);
+    float invslope2 = (v3.x - v1.x) / (v3.y - v1.y);
 
+    float curx1 = v1.x;
+    float curx2 = v1.x;
 
-    BeginBlendMode(BLEND_ADD_COLORS);
-    for (int32_t x = x0; x < x1; x++) {
-        for (int32_t y = y0; y < y1; y++) {
-            Sector model_sector = (Sector){.x = x, .y = y};
-            Sector *sector = map_find(&self->sectors, &model_sector);
-
-            if (sector == NULL) {
-                sector = malloc(sizeof(*sector));
-                Sector_generate(sector, x, y);
-                map_insert(&self->sectors, sector);
-            }
-
-            int32_t sec_x_ss = sector->x * SECTOR_SIZE * cam->scale + cam->tx;
-            int32_t sec_y_ss = sector->y * SECTOR_SIZE * cam->scale + cam->ty;
-            int32_t sec_size_ss = SECTOR_SIZE * cam->scale;
-            int32_t epsilon = 100; // allow 100px for objects that might draw themselves slightly over a sector boundary
-            bool offscreen_x = (sec_x_ss + sec_size_ss < -epsilon) || (sec_x_ss > screenWidth + epsilon);
-            bool offscreen_y = (sec_y_ss + sec_size_ss < -epsilon) || (sec_y_ss > screenHeight + epsilon);
-            if (offscreen_x || offscreen_y) {
+    for (int scanlineY = v1.y; scanlineY <= v2.y; scanlineY++) {
+        for (uint32_t x = min(curx1, curx2); x < max(curx1, curx2); x++) {
+            if (x > max3(v1.x, v2.x, v3.x) || x < min3(v1.x, v2.x, v3.x)) {
                 continue;
             }
-            // DrawRectangleLines(
-            //     sec_x_ss,
-            //     sec_y_ss,
-            //     sec_size_ss,
-            //     sec_size_ss,
-            //     WHITE
-            // );
-            for (uint32_t j = 0; j < sector->n_stars; j++) {
-                Star *star = &sector->stars[j];
-                if (cam->scale * star->visible_radius * 1.0 < 1.0 && star->radius < 5.75) continue;
-                if (!star->has_texture) {
-                    Star_generate_texture(star);
-                }
-                DrawTextureEx(
-                    star->texture,
-                    (Vector2) {
-                        .x = (sector->x * SECTOR_SIZE + star->offset_x) * cam->scale + cam->tx,
-                        .y = (sector->y * SECTOR_SIZE + star->offset_y) * cam->scale + cam->ty
-                    },
-                    0.0,
-                    // fmax(cam->scale, 5.0 / star->texture.width),
-                    cam->scale,
-                    WHITE
-                );
-                // DrawRectangleLines(
-                //        (sector->x * SECTOR_SIZE + star->offset_x) * cam->scale + cam->tx,
-                //        (sector->y * SECTOR_SIZE + star->offset_y) * cam->scale + cam->ty,
-                //        star->texture.width * cam->scale, star->texture.height * cam->scale, WHITE
-                // );
-            }
+            DrawRectangle(x * scl, scanlineY * scl, scl, scl, c);
         }
-    }
-    EndBlendMode();
-
-    for (int32_t x = x0; x < x1; x++) {
-        for (int32_t y = y0; y < y1; y++) {
-            Sector model_sector = (Sector){.x = x, .y = y};
-            Sector *sector = map_find(&self->sectors, &model_sector);
-            int32_t sec_x_ss = sector->x * SECTOR_SIZE * cam->scale + cam->tx;
-            int32_t sec_y_ss = sector->y * SECTOR_SIZE * cam->scale + cam->ty;
-            int32_t sec_size_ss = SECTOR_SIZE * cam->scale;
-            bool offscreen_x = (sec_x_ss + sec_size_ss < 0) || (sec_x_ss > screenWidth);
-            bool offscreen_y = (sec_y_ss + sec_size_ss < 0) || (sec_y_ss > screenHeight);
-            if (offscreen_x || offscreen_y) {
-                continue;
-            }
-            int32_t sec_size_ss_x = sec_size_ss;
-            int32_t sec_size_ss_y = sec_size_ss;
-
-            if (sec_x_ss + sec_size_ss < (int)((sector->x + 1) * SECTOR_SIZE * cam->scale + cam->tx)) {
-                sec_size_ss_x += 1;
-            }
-            if (sec_y_ss + sec_size_ss < (int)((sector->y + 1) * SECTOR_SIZE * cam->scale + cam->ty)) {
-                sec_size_ss_y += 1;
-            }
-
-            DrawRectangle(sec_x_ss, sec_y_ss, sec_size_ss_x, sec_size_ss_y, ColorAlpha(WHITE, density_weight * sector->n_stars / max_stars / 1.2));
-        }
+        curx1 += invslope1;
+        curx2 += invslope2;
     }
 }
 
+void fillTopFlatTriangle(Vec3f v1, Vec3f v2, Vec3f v3, Color c) {
+    float invslope1 = (v3.x - v1.x) / (v3.y - v1.y);
+    float invslope2 = (v3.x - v2.x) / (v3.y - v2.y);
+
+    float curx1 = v3.x;
+    float curx2 = v3.x;
+
+
+    for (int scanlineY = v3.y; scanlineY > v1.y; scanlineY--) {
+        // drawLine((int)curx1, scanlineY, (int)curx2, scanlineY);
+        for (uint32_t x = min(curx1, curx2); x < max(curx1, curx2); x++) {
+            DrawRectangle(x * scl, scanlineY * scl, scl, scl, c);
+        }
+        curx1 -= invslope1;
+        curx2 -= invslope2;
+    }
+}
+
+const float EPSILON = 0.00000000001;
+
+void drawTriangle(Tri t) {
+   /* at first sort the three vertices by y-coordinate ascending so v1 is the topmost vertice */
+    Vec3f v1 = t.a;
+    Vec3f v2 = t.b;
+    Vec3f v3 = t.c;
+
+    if (v1.y > v2.y) { Vec3f t = v1; v1 = v2; v2 = t; }
+    if (v1.y > v3.y) { Vec3f t = v1; v1 = v3; v3 = t; }
+    if (v2.y > v3.y) { Vec3f t = v2; v2 = v3; v3 = t; }
+
+    Color c = (Color){.r = rand() % 256, .g = rand() % 256, .b = rand() % 256, .a = 255};
+    
+    /* here we know that v1.y <= v2.y <= v3.y */
+    /* check for trivial case of bottom-flat triangle */
+    if (fabs(v2.y - v3.y) < EPSILON) {
+        fillBottomFlatTriangle(v1, v2, v3, c);
+    }
+    /* check for trivial case of top-flat triangle */
+    else if (fabs(v1.y - v2.y) < EPSILON) {
+        fillTopFlatTriangle(v1, v2, v3, c);
+    } else {
+        /* general case - split the triangle in a topflat and bottom-flat one */
+        Vec3f v4 = vec3f((int)(v1.x + ((float)(v2.y - v1.y) / (float)(v3.y - v1.y)) * (v3.x - v1.x)), v2.y, v3.z);
+        fillBottomFlatTriangle(v1, v2, v4, c);
+        fillTopFlatTriangle(v2, v4, v3, c);
+    }
+}
+
+Vec3f rotate_x(Vec3f coords, float rad) {
+    float cosa = cos(rad);
+    float sina = sin(rad);
+    float y = coords.y * cosa - coords.z * sina;
+    float z = coords.y * sina + coords.z * cosa;
+    return vec3f(coords.x, y, z);
+}
+
+Vec3f rotate_y(Vec3f coords, float rad) {
+    float cosa = cos(rad);
+    float sina = sin(rad);
+    float z = coords.z * cosa - coords.x * sina;
+    float x = coords.z * sina + coords.x * cosa;
+    return vec3f(x, coords.y, z);
+}
+
+Vec3f rotate_z(Vec3f coords, float rad) {
+    float cosa = cos(rad);
+    float sina = sin(rad);
+    float x = coords.x * cosa - coords.y * sina;
+    float y = coords.x * sina + coords.y * cosa;
+    return vec3f(x, y, coords.z);
+}
+
+Vec3f rotate(Vec3f coords, Vec3f angles) {
+    return rotate_z(rotate_y(rotate_x(coords, angles.x), angles.y), angles.z);
+}
+
+
+Vec3f angs = {.x = 0, .y = 0, .z = 0};
+Image img;
+Texture tex;
 Cam cam;
+Glider glider;
 
-uint32_t quad_hash(Quadrant *q) {
-    return hash(q->x) + hash(q->y);
-}
-
-bool quad_eq(Quadrant *q1, Quadrant *q2) {
-    return q1->x == q2->x && q1->y == q2->y;
-}
-
-uint32_t sector_hash(Sector *q) {
-    return hash(q->x) + hash(q->y);
-}
-
-bool sector_eq(Sector *q1, Sector *q2) {
-    return q1->x == q2->x && q1->y == q2->y;
-}
-
-Quadrant quad_generate(int32_t x, int32_t y) {
-    const int texture_size = QUADRANT_SIZE / QUADRANT_SCALE;
-    Image image = GenImageColor(QUADRANT_SIZE, QUADRANT_SIZE, BLACK);
-    for (int xq = 0; xq < texture_size; xq++) {
-        for (int yq = 0; yq < texture_size; yq++) {
-            float dx = xq * QUADRANT_SCALE + x * QUADRANT_SIZE - 100;
-            float dy = yq * QUADRANT_SCALE + y * QUADRANT_SIZE - 100;
-            // float dx = x - 100;
-            // float dy = y - 100;
-            float dist = sqrt(dx * dx + dy * dy) / 20;
-            if (dist < 1) {
-                dist = 1;
-            }
-            float value = (stb_perlin_fbm_noise3((xq * QUADRANT_SCALE + x * QUADRANT_SIZE) / 50.0, (yq * QUADRANT_SCALE + y * QUADRANT_SIZE) / 50.0, 0.0, 2.0, 0.5, 2) + 1) / 2.0;
-            int v = value * 0.802296 / 1.2 / dist * 255;
-            ImageDrawPixel(&image, xq, yq, (Color){.r = v, .g = v, .b = v, .a = 0xFF});
-        }
-    }
-
-    Texture2D texture = LoadTextureFromImage(image);
-    Quadrant quad = (Quadrant){
-        .x = x, .y = y,
-        .sectors = (SectorMap){.sectors = map_construct(&sector_hash, &sector_eq)},
-        .texture = texture,
-    };
-    UnloadImage(image);
-    return quad;
-}
-
+Vec tris;
 
 int main(void) {
     InitWindow(screenWidth, screenHeight, "raylib [core] example - basic window");
 
     SetTargetFPS(60);
 
-    // const int r = 200;
-    // map.sectors = malloc(r * r * sizeof(*map.sectors));
-    // map.sectors_len = r * r;
-    // map.sectors_cap = r * r;
-    // printf("%lu\n", sizeof(*map.sectors));
-    // for (int x = 0; x < r; x++) {
-    //     for (int y =  0; y < r; y++) {
-    //         Sector_generate(&map.sectors[y * r + x], x, y);
-    //     }
-    // }
-
-    quadmap = map_construct(&quad_hash, &quad_eq);
-
     cam.tx = 0;
-    cam.ty = 0;
-    cam.scale = 0.008;
+    cam.ty = 2700;
+    cam.scale = 1;
+    tris = read_obj("ask21.obj");
+    img = GenImageColor(128, 128, (Color){.r = 0, .g = 0, .b = 0, .a = 0});
+    tex = LoadTextureFromImage(img);
 
+    glider = (Glider){.pos = vec2f(10, 600), .vel = vec2f(20, 0), .rot = 0.1};
 #if defined(PLATFORM_WEB)
     emscripten_set_main_loop(draw, 0, 1);
 #else
@@ -657,21 +367,11 @@ int main(void) {
     }
 #endif
 
-    // for (uint32_t i = 0; i < map.sectors_len; i++) {
-    //     for (uint32_t j = 0; j < map.sectors[i].n_stars; j++) {
-    //         UnloadTexture(map.sectors[i].stars[j].texture);
-    //     }
-    // }
-
     CloseWindow();
     return 0;
 }
 
-#define QUADRANT_PIXELS (QUADRANT_SIZE * SECTOR_SIZE)
-
 void draw(void) {
-
-    
     if (IsMouseButtonDown(1)) {
         Vector2 delta = GetMouseDelta();
         cam.tx += delta.x;
@@ -680,8 +380,8 @@ void draw(void) {
     cam.tx -= GetMouseX();
     cam.ty -= GetMouseY();
 
-    float count = -GetMouseWheelMove();
-    float delta = count < 0 ? 1.1 : count > 0 ? 1.0/1.1 : 1.0;
+    double count = -GetMouseWheelMove();
+    double delta = count < 0 ? 1.1 : count > 0 ? 1.0/1.1 : 1.0;
     cam.scale *= delta;
     cam.tx *= delta;
     cam.ty *= delta;
@@ -690,61 +390,138 @@ void draw(void) {
 
     screenHeight = GetScreenHeight();
     screenWidth = GetScreenWidth();
+
+    if (IsKeyDown(KEY_UP)) {
+        glider.rot -= 0.01;
+    }
+    if (IsKeyDown(KEY_DOWN)) {
+        glider.rot += 0.01;
+    }
+
+    if (IsKeyDown(KEY_LEFT)) {
+        angs.x -= 0.02;
+    }
+    if (IsKeyDown(KEY_RIGHT)) {
+        angs.x += 0.02;
+    }
     
+    float dt = 1.0 / 60;
+    angs.y -= 9.81 * tanf(angs.x) / 10 * dt;
+
     BeginDrawing();
 
         clock_t a = clock();
-        ClearBackground(BLACK);
+        ClearBackground((Colour){.r = 120, .g = 190, .b = 255, .a = 255});
 
-        float width = GetScreenWidth();
-        float height = GetScreenHeight();
+        double width = GetScreenWidth();
+        double height = GetScreenHeight();
 
-        int32_t x0 = ((-cam.tx) / cam.scale) / QUADRANT_PIXELS;
-        int32_t y0 = ((-cam.ty) / cam.scale) / QUADRANT_PIXELS;
-        int32_t x1 = x0 + ceil(width / QUADRANT_PIXELS / cam.scale);
-        int32_t y1 = y0 + ceil(height / QUADRANT_PIXELS / cam.scale);
-
-        // no idea
-        if (cam.tx > 0) x0 -= 1;
-        if (cam.ty > 0) y0 -= 1;
-        if (cam.tx < 0) x1 += 1;
-        if (cam.ty < 0) y1 += 1;
-
-        for (int32_t x = x0; x < x1; x++) {
-            for (int32_t y = y0; y < y1; y++) {
-                // printf("%d %d, ", x, y);
-                Quadrant test_quad = (Quadrant) {.x = x, .y = y};
-                Quadrant *quad = map_find(&quadmap, &test_quad);
-                if (quad == NULL) {
-                    quad = malloc(sizeof(*quad));
-                    *quad = quad_generate(x, y);
-                    map_insert(&quadmap, quad);
-                    // printf("Made new quad %d %d\n", x, y);
-                }
-                if (log(cam.scale) < -5) {
-                    DrawTextureEx(quad->texture, (Vector2){
-                            .x = quad->x * QUADRANT_SIZE * SECTOR_SIZE * cam.scale + cam.tx,
-                            .y = quad->y * QUADRANT_SIZE * SECTOR_SIZE * cam.scale + cam.ty,
-                        }, 0.0, cam.scale * SECTOR_SIZE * QUADRANT_SCALE, WHITE);
-                } else {
-                    SectorMap_draw(&quad->sectors, &cam, x, y);
-                }
+        
+        for (uint32_t i = 0; i < width; i++) {
+            double x = (i - cam.tx) / cam.scale;
+            // printf("%f\n", powf(stb_perlin_noise3(x / 500.0, 0.0, 0.0, 0, 0, 0), 1.6));
+            double height_here = (stb_perlin_fbm_noise3(x / 300.0, 0.0, 0.0, 2.0, 0.5, 6) + 0.25) * 500.0 * powf(fabs(stb_perlin_noise3(x / 800.0, 0.361361332222, 0.9989821379171, 0, 0, 0)), 2.0) + 1.0 + stb_perlin_fbm_noise3(x / 10000.0, 11.32135137, -0.329987654, 2.0, 0.5, 3) * 900.0;
+            const double sea_level = -40000;
+            if (height_here < sea_level) {
+                height_here = sea_level;
             }
-        }
-        // printf("\n");
+            uint32_t height_px = -height_here * cam.scale + cam.ty;
+            DrawLine(i, height_px, i, height, fabs(height_here - sea_level) < 0.001 ? BLUE : DARKGREEN);
 
-        clock_t b = clock();
-        double time = (double)(b-a) / CLOCKS_PER_SEC;
-        char ftime[100];
-        // sprintf(ftime, "%f", time * 1000);
-        float rate = GetFPS();
-        char frate[100];
-        // sprintf(frate, "%f", rate);
-        char zoom[100];
-        // sprintf(zoom, "%f", log(cam.scale));
-        DrawText(ftime, 0, 0, 20, WHITE);
-        DrawText(frate, 0, 22, 20, WHITE);
-        DrawText(zoom, 0, 44, 20, WHITE);
+            double thermal_strenght_here = stb_perlin_fbm_noise3(x / 300.0, 0.98531, 0.8531, 2.0, 0.5, 2.0);
+            uint8_t ta = fabs(thermal_strenght_here) * 128;
+            uint8_t r = thermal_strenght_here > 0 ? 255 : 255 - ta;
+            uint8_t g = 255 - ta;
+            uint8_t b = thermal_strenght_here > 0 ? 255 - ta : 255;
+            DrawLine(i, 0, i, height_px, (Colour){.r = r, .g = g, .b = b, .a = 255});
+
+        }
+
+        Vec2f pos = vec2f(glider.pos.x, -glider.pos.y);
+        cam.tx = width/2 - pos.x * cam.scale;
+        cam.ty = height/2 - pos.y * cam.scale;
+        DrawLine(pos.x * cam.scale + cam.tx, pos.y * cam.scale + cam.ty, (pos.x + 20 * cos(glider.rot)) * cam.scale + cam.tx, (pos.y - 20 * sin(glider.rot)) * cam.scale + cam.ty, BLACK);
+        DrawLine(pos.x * cam.scale + cam.tx, pos.y * cam.scale + cam.ty, (pos.x + glider.vel.x * 0.8) * cam.scale + cam.tx, (pos.y - glider.vel.y * 0.8) * cam.scale + cam.ty, BLACK);
+
+        angs.z = glider.rot;
+        srand(0);
+
+        for (uint32_t i = 0; i < tris.len; i++) {
+            Tri t = *(Tri*)Vec_idx(&tris, i);
+            t.a = vec3f_add(vec3f_mul(rotate(t.a, vec3f_add(angs, vec3f(PI/2, 0, 0))), 2), vec3f(100, 140, 0.0));
+            t.b = vec3f_add(vec3f_mul(rotate(t.b, vec3f_add(angs, vec3f(PI/2, 0, 0))), 2), vec3f(100, 140, 0.0));
+            t.c = vec3f_add(vec3f_mul(rotate(t.c, vec3f_add(angs, vec3f(PI/2, 0, 0))), 2), vec3f(100, 140, 0.0));
+
+            drawTriangle(t);
+        }
+
+        
+        double thermal_strength_here = stb_perlin_fbm_noise3(glider.pos.x / 300.0, 0.98531, 0.8531, 2.0, 0.5, 2.0);
+        // double thermal_strength_here = 0.2;
+
+        double speed, alpha, Cl_alpha, Cd_alpha, lift_mag, drag_mag;
+        for (uint32_t i = 0; i < 100; i++) {
+            speed = vec2f_mag(glider.vel);
+            alpha = glider.rot - atan2(glider.vel.y, glider.vel.x);
+            while (alpha > PI) {
+                alpha -= PI;
+            }
+            while (alpha < -PI) {
+                alpha += PI;
+            }
+            // if (alpha >= radians(17.5)) {
+            //     glider.rot -= alpha - radians(17.5);
+            // }
+            const double e0 = 0.85;
+            const double AR = 16.0;
+            const double m = 400;
+            // double Cl_alpha = (alpha + 0.05235987755982988) / 0.2617993877991494;
+            Cl_alpha = Cl_of_alpha(alpha);
+            Cd_alpha = 0.02 + Cd_of_alpha(alpha);// + Cl_alpha * Cl_alpha / (PI * e0 * AR);
+            const double S = 17.95;
+            const double rho = 1.225;
+            lift_mag = 0.5 * rho * speed * speed * S * Cl_alpha;
+            drag_mag = 0.5 * rho * speed * speed * S * Cd_alpha;
+
+            Vec2f airflow_dir = vec2f_add(vec2f_rotate(vec2f_to_norm(glider.vel), PI), vec2f(0.0, thermal_strength_here));
+            Vec2f lift = vec2f_mul(vec2f_rotate(airflow_dir, -PI/2), lift_mag);
+            Vec2f drag = vec2f_mul(airflow_dir, drag_mag);
+            Vec2f weight = vec2f(0.0, -m * 9.81);
+
+            Vec2f total = vec2f_add(lift, vec2f_add(drag, weight));
+
+            const double dt = 1.0 / 2000.0;
+
+            Vec2f accel = vec2f_div(total, m);
+            glider.vel = vec2f_add(glider.vel, vec2f_mul(accel, dt));
+            glider.pos = vec2f_add(glider.pos, vec2f_mul(glider.vel, dt));
+            // printf("%f %f, %f %f, %f\n", lift_mag, drag_mag, Cl_alpha, Cd_alpha, alpha);
+        }
+
+        double glide_ratio = glider.vel.x / glider.vel.y;
+
+        char speedb[100];
+        sprintf(speedb,       "Speed:       %f", speed * 2);
+        DrawText(speedb, 0, 22 * 2, 20, WHITE);
+        char alphab[100];
+        sprintf(alphab,       "alpha:       %f", alpha / PI * 180);
+        DrawText(alphab, 0, 22 * 3, 20, WHITE);
+        char glide_ratiob[100];
+        sprintf(glide_ratiob, "glide ratio: %f %f", lift_mag / drag_mag, glide_ratio);
+        DrawText(glide_ratiob, 0, 22 * 4, 20, WHITE);
+        char clb[100];
+        sprintf(clb, "C_l: %f", Cl_alpha);
+        DrawText(clb, 0, 22 * 5, 20, WHITE);
+
+    clock_t b = clock();
+    double time = (double)(b-a) / CLOCKS_PER_SEC;
+    char ftime[100];
+    sprintf(ftime, "%f", time * 1000);
+    double rate = GetFPS();
+    char frate[100];
+    sprintf(frate, "%f", rate);
+    DrawText(ftime, 0, 0, 20, WHITE);
+    DrawText(frate, 0, 22, 20, WHITE);
 
     EndDrawing();
 }
